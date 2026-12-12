@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"golang.org/x/text/encoding/unicode"
 )
@@ -115,6 +116,7 @@ func TestUTF8Conversion(t *testing.T) {
 		{"long XML declaration", "text/xml", []byte(longDecl + "<p>\xcf</p>"), []byte(longDecl + "<p>П</p>"), false},
 		{"XML header overrides declaration", "text/xml; charset=windows-1252", []byte(xmlDecl + "<p>\xcf</p>"), []byte(xmlDecl + "<p>Ï</p>"), false},
 		{"XML BOM overrides header", "text/xml; charset=windows-1252", []byte("\ufeff<p>é</p>"), []byte("\ufeff<p>é</p>"), false},
+		{"UTF-16 BOM overrides header", "text/plain; charset=windows-1252", []byte("\xff\xfe\xe9\x00"), []byte("\ufeffé"), false},
 		{"XML UTF-16BE without BOM", "application/xml", []byte(utf16Body), []byte(utf16XML), false},
 		{"json", "application/problem+json; charset=windows-1252", json, json, false},
 		{"zip", "application/zip; charset=windows-1252", zip, zip, false},
@@ -146,6 +148,48 @@ func TestUTF8Conversion(t *testing.T) {
 				t.Fatalf("unconverted = %q, error = %v, want %q", got, err, tt.payload)
 			}
 		})
+	}
+}
+
+func TestUTF8StreamDeliversAvailableText(t *testing.T) {
+	for _, tt := range []struct{ contentType, chunk string }{
+		{"text/plain", "a"},
+		{"text/event-stream; charset=utf-8", "data: café\n\n"},
+		{"text/html; charset=utf-8", "<p>hello"},
+		{"text/xml", "<a>"},
+		{"application/xml", "<?xml version='1.0'?><item>"},
+	} {
+		t.Run(tt.contentType, func(t *testing.T) {
+			// Simulate a stream that fails after the first flushed chunk.
+			body := io.MultiReader(strings.NewReader(tt.chunk), iotest.ErrReader(io.ErrUnexpectedEOF))
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {tt.contentType}}, Body: io.NopCloser(body)}, nil
+			})
+			client := New(WithHTTPClient(&http.Client{Transport: transport}), WithUTF8Conversion())
+			r, err := client.GetReader(t.Context(), "https://example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			data, err := io.ReadAll(r)
+			if string(data) != tt.chunk || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("body = %q, error = %v", data, err)
+			}
+		})
+	}
+}
+
+func TestUnsupportedXMLCharsetIsNotRetried(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/xml"}},
+			Body: io.NopCloser(strings.NewReader(`<?xml version="1.0" encoding="unknown-encoding"?><p/>`))}, nil
+	})
+	client := New(WithHTTPClient(&http.Client{Transport: transport}), WithUTF8Conversion(), fixedBackOff(0))
+	_, err := client.GetBytes(t.Context(), "https://example.test")
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "unknown-encoding") {
+		t.Fatalf("attempts = %d, error = %v", calls, err)
 	}
 }
 

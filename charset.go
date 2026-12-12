@@ -3,6 +3,8 @@ package retryrequest
 import (
 	"bufio"
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"regexp"
@@ -16,6 +18,8 @@ import (
 
 const charsetPreviewSize = 1024
 
+var errUnsupportedCharset = errors.New("unsupported charset")
+
 func newCharsetReader(input io.Reader, contentType string, limit int64) (io.Reader, error) {
 	mediaType, params, _ := mime.ParseMediaType(contentType)
 	_, subtype, _ := strings.Cut(mediaType, "/")
@@ -27,28 +31,41 @@ func newCharsetReader(input io.Reader, contentType string, limit int64) (io.Read
 	}
 
 	r := bufio.NewReaderSize(input, charsetPreviewSize+utf8.UTFMax-1)
-	preview, err := r.Peek(charsetPreviewSize)
+	// A stream may flush only a few bytes at a time. Look for a BOM
+	// without waiting for a full sample when the encoding is already known.
+	preview, err := r.Peek(1)
+	if err == nil {
+		switch preview[0] {
+		case 0xfe, 0xff:
+			preview, err = r.Peek(2)
+		case 0xef:
+			preview, err = r.Peek(3)
+		}
+	}
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
-
-	// Only HTML uses meta tags and the HTML encoding fallback. For other
-	// media types, three bytes suffice for a UTF-8 or UTF-16 BOM.
-	if mediaType == "text/html" {
-		enc, _, _ := charset.DetermineEncoding(preview, contentType)
-		return enc.NewDecoder().Reader(r), nil
-	}
-	if enc, _, certain := charset.DetermineEncoding(preview[:min(3, len(preview))], ""); certain {
-		return enc.NewDecoder().Reader(r), nil
+	if len(preview) >= 2 {
+		if enc, _, certain := charset.DetermineEncoding(preview, ""); certain {
+			return enc.NewDecoder().Reader(r), nil
+		}
 	}
 	label := params["charset"]
 	if isXML {
 		if label != "" {
 			return xmlLabelReader(label, r)
 		}
-		return xmlCharsetReader(r, preview, limit)
+		return xmlCharsetReader(r, limit)
 	}
 	if enc, _ := charset.Lookup(label); enc != nil {
+		return enc.NewDecoder().Reader(r), nil
+	}
+	if mediaType == "text/html" {
+		preview, err := r.Peek(charsetPreviewSize)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		enc, _, _ := charset.DetermineEncoding(preview, contentType)
 		return enc.NewDecoder().Reader(r), nil
 	}
 	return &plainTextReader{input: r}, nil
@@ -114,7 +131,21 @@ func sniffPlainText(r *bufio.Reader) (io.Reader, error) {
 // instructions such as xml-stylesheet and attributes in the document body.
 var xmlEncoding = regexp.MustCompile(`^<\?xml(?:\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+'))?\s+encoding\s*=\s*["']([A-Za-z][A-Za-z0-9._-]*)["']`)
 
-func xmlCharsetReader(r *bufio.Reader, preview []byte, limit int64) (io.Reader, error) {
+func xmlCharsetReader(r *bufio.Reader, limit int64) (io.Reader, error) {
+	preview, err := r.Peek(2)
+	if err == nil {
+		switch string(preview) {
+		case "<?":
+			preview, err = r.Peek(len("<?xml "))
+		case "\x00<", "<\x00":
+			preview, err = r.Peek(4)
+		default:
+			return r, nil
+		}
+	}
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
 	switch {
 	case bytes.HasPrefix(preview, []byte("\x00<\x00?")):
 		return charset.NewReaderLabel("utf-16be", r)
@@ -126,7 +157,8 @@ func xmlCharsetReader(r *bufio.Reader, preview []byte, limit int64) (io.Reader, 
 		return r, nil
 	}
 	var body io.Reader = r
-	if len(preview) == charsetPreviewSize && !bytes.ContainsRune(preview, '>') {
+	preview, _ = r.Peek(r.Buffered())
+	if !bytes.ContainsRune(preview, '>') {
 		// A declaration may span buffers. Its ASCII bytes also count towards
 		// the output limit, so stop sniffing once the caller must hit it.
 		var decl bytes.Buffer
@@ -155,5 +187,8 @@ func xmlLabelReader(label string, r io.Reader) (io.Reader, error) {
 	if enc, _ := ianaindex.IANA.Encoding(label); enc != nil {
 		return enc.NewDecoder().Reader(r), nil
 	}
-	return charset.NewReaderLabel(label, r)
+	if enc, _ := charset.Lookup(label); enc != nil {
+		return enc.NewDecoder().Reader(r), nil
+	}
+	return nil, fmt.Errorf("%w: %q", errUnsupportedCharset, label)
 }

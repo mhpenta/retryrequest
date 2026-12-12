@@ -7,8 +7,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,7 +27,8 @@ func DefaultRetryIf(resp *http.Response, err error) bool {
 		if resp == nil {
 			return !terminalError(err) && !IsPermanentTransportError(err)
 		}
-		return resp.StatusCode >= 200 && resp.StatusCode < 300 && !permanentReadError(err)
+		return resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+			!permanentReadError(err) && !errors.Is(err, errUnsupportedCharset)
 	}
 	if resp == nil {
 		return false
@@ -44,9 +45,9 @@ func DefaultRetryIf(resp *http.Response, err error) bool {
 
 // IsPermanentTransportError reports transport failures that a retry cannot fix:
 // a certificate the client rejects, a TLS connection to a server that does not
-// speak TLS, a URL scheme the transport does not support, or a header or method
-// that net/http rejects before sending. DNS "no such host" is deliberately not
-// included, because some resolvers report it while offline.
+// speak TLS, a URL scheme the transport does not support, or a malformed
+// request that net/http rejects before sending. DNS "no such host" stays
+// retryable because some resolvers report it while offline.
 func IsPermanentTransportError(err error) bool {
 	var (
 		verification     *tls.CertificateVerificationError
@@ -69,8 +70,14 @@ func IsPermanentTransportError(err error) bool {
 		return false
 	}
 	message := err.Error()
+	switch message {
+	case "http: nil Request.URL", "http: no Host in request URL", "http: invalid Host header",
+		"http: Request.RequestURI can't be set in client requests":
+		return true
+	}
 	return strings.HasPrefix(message, `unsupported protocol scheme "`) ||
 		strings.HasPrefix(message, "net/http: invalid header ") ||
+		strings.HasPrefix(message, "net/http: invalid trailer ") ||
 		strings.HasPrefix(message, "net/http: invalid method ")
 }
 
@@ -85,8 +92,17 @@ func permanentReadError(err error) bool {
 	return terminalError(err) || errors.Is(err, gzip.ErrHeader)
 }
 
-// responseError describes a failed response from the body bytes already read.
-func responseError(resp *http.Response, host string, raw []byte) *StatusError {
+// responseError drains a bounded prefix for connection reuse and makes it
+// available to the retry predicate after closing the underlying body.
+func responseError(resp *http.Response, host string) (*StatusError, error) {
+	var raw []byte
+	var err error
+	// A 101 body is the upgraded connection. Reading it can block indefinitely.
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))
+	}
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	if resp.Request != nil && resp.Request.URL != nil {
 		host = resp.Request.URL.Hostname()
 	}
@@ -96,12 +112,12 @@ func responseError(resp *http.Response, host string, raw []byte) *StatusError {
 		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		Header:     resp.Header,
 		Body:       errorBodyExcerpt(raw, resp.Header),
-	}
+	}, err
 }
 
 // errorBodyExcerpt returns the start of a failed response's body. A gzip body
-// is decompressed as far as the bytes read allow; if that yields nothing, the
-// raw bytes are kept.
+// is decompressed as far as the bytes read allow. Keep raw bytes only if
+// decoding fails before producing output.
 func errorBodyExcerpt(raw []byte, header http.Header) []byte {
 	if len(raw) == 0 {
 		return nil
@@ -109,8 +125,9 @@ func errorBodyExcerpt(raw []byte, header http.Header) []byte {
 	if strings.EqualFold(strings.TrimSpace(header.Get("Content-Encoding")), "gzip") {
 		if reader, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
 			// A read error after some output only means the excerpt is partial.
-			decoded, _ := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
-			if len(decoded) > 0 {
+			decoded, err := io.ReadAll(io.LimitReader(reader, maxErrorBodyBytes))
+			_ = reader.Close()
+			if err == nil || len(decoded) > 0 {
 				return decoded
 			}
 		}
@@ -120,7 +137,7 @@ func errorBodyExcerpt(raw []byte, header http.Header) []byte {
 
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
-	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil && seconds <= uint64(math.MaxInt64/time.Second) {
 		return time.Duration(seconds) * time.Second
 	}
 	if at, err := http.ParseTime(value); err == nil {
@@ -143,30 +160,30 @@ func (c *Client) defaultBackOff() backoff.BackOff {
 
 // A status wait is a minimum unless the caller selects a fixed wait for 503.
 type statusWait struct {
-	delay  time.Duration
-	source string
-	exact  bool
+	delay     time.Duration
+	overLimit RetryReason
+	exact     bool
 }
 
 func (c *Client) waitForStatus(status *StatusError) statusWait {
 	switch status.StatusCode {
 	case http.StatusTooManyRequests:
 		if c.minWaitOn429 > status.RetryAfter {
-			return statusWait{delay: c.minWaitOn429, source: "configured 429 minimum"}
+			return statusWait{delay: c.minWaitOn429, overLimit: RetryReason429WaitTooLong}
 		}
 	case http.StatusServiceUnavailable:
 		if c.waitOn503 > 0 {
 			if status.RetryAfter >= 0 {
-				return statusWait{delay: status.RetryAfter, source: "Retry-After", exact: true}
+				return statusWait{delay: status.RetryAfter, overLimit: RetryReasonRetryAfterTooLong, exact: true}
 			}
-			return statusWait{delay: c.waitOn503, source: "configured 503 wait", exact: true}
+			return statusWait{delay: c.waitOn503, overLimit: RetryReason503WaitTooLong, exact: true}
 		}
 	default:
 		if !c.retryAfterAll {
 			return statusWait{}
 		}
 	}
-	return statusWait{delay: status.RetryAfter, source: "Retry-After"}
+	return statusWait{delay: status.RetryAfter, overLimit: RetryReasonRetryAfterTooLong}
 }
 
 // retrySchedule applies the status policy and request limits to each backoff.
@@ -176,28 +193,30 @@ type retrySchedule struct {
 	maxWait    time.Duration
 	capped     bool
 	statusWait statusWait
-	stopReason string
+	stop       *RetryError   // Set when this schedule rejects a retry.
+	wait       time.Duration // Proposed delay checked by backoff's elapsed-time budget.
 }
 
 func (s *retrySchedule) NextBackOff() time.Duration {
 	if s.capped && s.statusWait.delay > s.maxWait {
-		s.stopReason = fmt.Sprintf("%s exceeds maximum wait of %s", s.statusWait.source, s.maxWait)
+		s.stop = &RetryError{Reason: s.statusWait.overLimit, Wait: s.statusWait.delay, MaxWait: s.maxWait}
 		return backoff.Stop
 	}
 	next := s.BackOff.NextBackOff()
 	if next == backoff.Stop {
+		s.stop = &RetryError{Reason: RetryReasonBackOffStop}
 		return backoff.Stop
 	}
 	if s.capped {
 		next = min(next, s.maxWait)
 	}
-	wait := max(0, next, s.statusWait.delay)
+	s.wait = max(0, next, s.statusWait.delay)
 	if s.statusWait.exact {
-		wait = s.statusWait.delay
+		s.wait = s.statusWait.delay
 	}
-	if deadline, ok := s.ctx.Deadline(); ok && time.Until(deadline) <= wait {
-		s.stopReason = fmt.Sprintf("retry wait of %s would reach the context deadline", wait)
+	if deadline, ok := s.ctx.Deadline(); ok && time.Until(deadline) <= s.wait {
+		s.stop = &RetryError{Reason: RetryReasonContextDeadline, Wait: s.wait}
 		return backoff.Stop
 	}
-	return wait
+	return s.wait
 }

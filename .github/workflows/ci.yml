@@ -14,7 +14,7 @@ jobs:
     strategy:
       matrix:
         # The minimum in go.mod, and the latest release.
-        go: ["1.26.11", "stable"]
+        go: ["1.26.12", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

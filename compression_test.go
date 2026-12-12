@@ -95,6 +95,14 @@ func TestDoUsesTransparentGzip(t *testing.T) {
 	}
 }
 
+func TestRangeDoesNotRequestGzip(t *testing.T) {
+	server, accepted := gzipServer(t, []byte("part"))
+	_, err := New(WithHeader("Range", "bytes=10-13")).GetBytes(t.Context(), server.URL)
+	if err != nil || accepted()[0] != "" {
+		t.Fatalf("Accept-Encoding = %q, error = %v", accepted(), err)
+	}
+}
+
 // A caller that chooses its own Accept-Encoding gets what it asked for.
 func TestCallerAcceptEncodingIsKept(t *testing.T) {
 	server, accepted := gzipServer(t, []byte("identity please"))

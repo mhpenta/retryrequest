@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestStatusErrorCarriesHeaderAndBody(t *testing.T) {
@@ -58,6 +59,31 @@ func TestStatusErrorBodyIsDecompressed(t *testing.T) {
 	var status *StatusError
 	if !errors.As(err, &status) || string(status.Body) != problem {
 		t.Fatalf("body = %q, error = %v", status.Body, err)
+	}
+}
+
+func TestEmptyGzipStatusBody(t *testing.T) {
+	empty := gzipBytes(t, nil)
+	if got := errorBodyExcerpt(empty, http.Header{"Content-Encoding": {"gzip"}}); len(got) != 0 {
+		t.Fatalf("empty gzip response produced %d error body bytes", len(got))
+	}
+}
+
+func TestRetryErrorMessages(t *testing.T) {
+	for _, tt := range []struct {
+		reason RetryReason
+		detail string
+	}{
+		{RetryReasonMaxAttempts, "maximum attempts reached"},
+		{RetryReasonMaxElapsedTime, "maximum retry elapsed time exceeded"},
+		{RetryReasonContextDeadline, "retry wait of 2s would reach the context deadline"},
+		{RetryReasonBackOffStop, "backoff policy stopped retries"},
+	} {
+		err := &RetryError{Attempts: 2, Reason: tt.reason, Wait: 2 * time.Second, Err: io.ErrUnexpectedEOF}
+		want := "HTTP request failed after 2 attempts: unexpected EOF (" + tt.detail + ")"
+		if err.Error() != want || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%s: error = %q, want %q with original cause", tt.reason, err, want)
+		}
 	}
 }
 

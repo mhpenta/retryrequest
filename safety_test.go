@@ -99,6 +99,29 @@ func TestPostNotResentAfterConnectionDrop(t *testing.T) {
 	}
 }
 
+func TestSharedAndBlankKeysDoNotEnableTransportReplay(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		defer req.Body.Close()
+		for _, name := range []string{"Idempotency-Key", "X-Idempotency-Key"} {
+			if _, ok := req.Header[name]; ok {
+				t.Errorf("unexpected %s reached the transport", name)
+			}
+		}
+		return nil, io.ErrUnexpectedEOF
+	})
+	client := New(WithHTTPClient(&http.Client{Transport: transport}), fixedBackOff(0),
+		WithHeader("Idempotency-Key", "shared"), WithBeforeAttempt(func(req *http.Request, _ int) error {
+			req.Header.Set("X-Idempotency-Key", " ")
+			return nil
+		}))
+	_, err := client.PostBytes(t.Context(), "https://example.test", "text/plain", []byte("write"))
+	if !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 {
+		t.Fatalf("error = %v, attempts = %d", err, calls)
+	}
+}
+
 var uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func TestIdempotencyKey(t *testing.T) {

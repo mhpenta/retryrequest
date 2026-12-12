@@ -4,7 +4,7 @@
 //
 // It retries transport errors, 408, 425, 429, and most 5xx responses with
 // jittered exponential backoff, honoring Retry-After. Requests that are not
-// idempotent, such as POST, are sent once unless they carry an idempotency
+// idempotent, such as POST, get one attempt unless they carry an idempotency
 // key or the client opts in. GetBytes and PostBytes read the body inside each
 // attempt, so a truncated body is fetched again; GetReader and Do return the
 // open response. Failures come back as *StatusError, *RetryError, or the
@@ -12,16 +12,11 @@
 package retryrequest
 
 import (
-	"bytes"
 	"context"
-	"crypto/rand"
 	"errors"
-	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
@@ -69,6 +64,7 @@ type Client struct {
 	retryNonIdempotent bool
 	idempotencyHeader  string
 	beforeAttempt      func(*http.Request, int) error
+	onRetry            func(RetryEvent)
 }
 
 // New constructs a client. Defaults are four attempts, a 30-second retry
@@ -104,220 +100,111 @@ func New(opts ...Option) *Client {
 //
 // Like http.Client.Do, Do takes ownership of req.Body. Retries of a request
 // with a body require req.GetBody to return a fresh copy. Requests with a
-// method that is not idempotent, such as POST or PATCH, are sent once unless
-// they carry an idempotency key or the client was built with
-// WithRetryNonIdempotent.
+// method that is not idempotent, such as POST or PATCH, get one attempt
+// unless they carry an idempotency key or the client was built with
+// WithRetryNonIdempotent. Each attempt follows the HTTP client's redirect
+// policy, which may forward the request body on a 307 or 308.
 func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, errors.New("retryrequest: nil request")
+	}
+	if ctx == nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("retryrequest: nil context")
+	}
 	resp, _, err := c.do(ctx, req, nil)
 	return resp, err
 }
 
-// readFunc consumes a 2xx response within an attempt and always closes its body.
-type readFunc func(*http.Response) ([]byte, error)
-
-type attemptResult struct {
-	resp    *http.Response
-	payload []byte
+// retryCall holds state for one logical request, shared only by its attempts.
+type retryCall struct {
+	client     *Client
+	request    *http.Request // Template with defaults and a stable idempotency key.
+	read       readFunc
+	schedule   retrySchedule
+	started    time.Time
+	host       string
+	replayable bool
+	fallback   bool
+	attempts   int
+	statusCode int
+	lastErr    error
 }
 
-// do runs the retry loop. With a nil read it returns the open response. With a
-// read it consumes the body inside each attempt, so a body cut off mid-transfer
-// is retried under the same attempt and time budget as a failed status.
+// do runs the retry loop. A nil read passes the open response to the caller.
 func (c *Client) do(ctx context.Context, req *http.Request, read readFunc) (*http.Response, []byte, error) {
-	host := req.URL.Hostname()
-	schedule := &retrySchedule{
-		ctx:     ctx,
-		BackOff: c.newBackOff(),
-		maxWait: c.maxWait,
-		capped:  c.maxWaitSet,
+	call := &retryCall{
+		client:  c,
+		started: time.Now(),
+		request: c.requestWithDefaults(ctx, req),
+		read:    read,
+		schedule: retrySchedule{
+			ctx:     ctx,
+			BackOff: c.newBackOff(),
+			maxWait: c.maxWait,
+			capped:  c.maxWaitSet,
+		},
 	}
-	hasBody := req.Body != nil && req.Body != http.NoBody
-	request := c.requestWithDefaults(ctx, req)
-	retryMethod := c.prepareReplay(request, req.Header)
-	replayable := retryMethod && (!hasBody || req.GetBody != nil)
-
-	var (
-		attempts int
-		lastErr  error
-		fallback bool
-	)
-
-	// finish ends a failed attempt: it stops on cancellation or a final
-	// failure, and otherwise asks backoff to schedule another attempt.
-	finish := func(retry bool) (attemptResult, error) {
-		if ctx.Err() != nil {
-			return attemptResult{}, backoff.Permanent(contextError(ctx, lastErr))
-		}
-		if !retry {
-			return attemptResult{}, backoff.Permanent(lastErr)
-		}
-		// Keep the real cause outside Retry so a transport error wrapping
-		// backoff.RetryAfter cannot override the HTTP wait policy.
-		return attemptResult{}, errRetry
+	if req.URL != nil {
+		call.host = req.URL.Hostname()
 	}
+	call.replayable = c.prepareReplay(call.request, req.Header) &&
+		(req.Body == nil || req.Body == http.NoBody || req.GetBody != nil)
 
-	operation := func() (attemptResult, error) {
-		if ctx.Err() != nil {
-			if attempts == 0 && hasBody {
-				_ = req.Body.Close()
-			}
-			return attemptResult{}, backoff.Permanent(contextError(ctx, lastErr))
-		}
-		attempt := request.Clone(ctx)
-		if fallback {
-			attempt.Header.Del("User-Agent")
-		}
-		if attempts > 0 && hasBody {
-			body, err := req.GetBody()
-			if err != nil {
-				return attemptResult{}, backoff.Permanent(errors.Join(lastErr, fmt.Errorf("replay request body: %w", err)))
-			}
-			attempt.Body = body
-		}
-		attempts++
-		schedule.statusWait = statusWait{}
-		if c.beforeAttempt != nil {
-			if err := c.beforeAttempt(attempt, attempts); err != nil {
-				if attempt.Body != nil {
-					_ = attempt.Body.Close()
-				}
-				return attemptResult{}, backoff.Permanent(errors.Join(lastErr, fmt.Errorf("before attempt %d: %w", attempts, err)))
-			}
-		}
-
-		resp, err := c.send(attempt)
-		if errors.Is(err, errRateLimitWait) {
-			// This round trip never started. Keep the failure that led to it.
-			lastErr = errors.Join(lastErr, err)
-			return finish(false)
-		}
-		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if read == nil {
-				return attemptResult{resp: resp}, nil
-			}
-			payload, readErr := read(resp)
-			if readErr == nil {
-				return attemptResult{payload: payload}, nil
-			}
-			lastErr = readErr
-			return finish(ctx.Err() == nil && replayable && !permanentReadError(readErr) && c.retryIf(resp, readErr))
-		}
-
-		lastErr = err
-		if err == nil {
-			// Read what draining would read anyway, so the connection can be
-			// reused, and keep the bytes for the error and the retry.
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxDrainBytes))
-			_ = resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(raw))
-			status := responseError(resp, host, raw)
-			lastErr = status
-			schedule.statusWait = c.waitForStatus(status)
-		}
-		// On a redirect error net/http has already closed any response body.
-		retry := ctx.Err() == nil && !terminalError(err) && replayable && c.retryIf(resp, err)
-		fallback = fallback || (retry && c.fallbackUserAgent && err != nil && resp == nil)
-		return finish(retry)
-	}
-
-	result, err := backoff.Retry(ctx, operation,
-		backoff.WithBackOff(schedule),
+	result, err := backoff.Retry(ctx, call.runAttempt,
+		backoff.WithBackOff(&call.schedule),
 		backoff.WithMaxTries(c.maxAttempts),
 		backoff.WithMaxElapsedTime(c.maxElapsed),
-		backoff.WithNotify(func(_ error, wait time.Duration) {
-			if c.logger != nil {
-				c.logger.InfoContext(ctx, "Retrying HTTP request", "host", host, "attempt", attempts, "wait", wait)
-			}
-		}),
+		backoff.WithNotify(call.notify),
 	)
-	if err == nil {
-		return result.resp, result.payload, nil
+	if err != nil {
+		return nil, nil, call.failure(err)
 	}
+	return result.resp, result.payload, nil
+}
+
+// backoff calls notify only after checking the attempt and time budgets.
+func (r *retryCall) notify(_ error, delay time.Duration) {
+	if hook := r.client.onRetry; hook != nil {
+		hook(RetryEvent{
+			Attempt:    r.attempts,
+			Host:       r.host,
+			StatusCode: r.statusCode,
+			Err:        r.lastErr,
+			Elapsed:    time.Since(r.started),
+			Delay:      delay,
+		})
+	}
+	if logger := r.client.logger; logger != nil {
+		logger.InfoContext(r.request.Context(), "Retrying HTTP request", "host", r.host, "attempt", r.attempts, "wait", delay)
+	}
+}
+
+func (r *retryCall) failure(err error) error {
 	outcome := backoff.AsRetryError(err)
 	if outcome == nil {
-		// backoff documents a *RetryError for every failure; keep any other
-		// error rather than dereferencing nil.
-		return nil, nil, err
+		return err
 	}
 	if !errors.Is(outcome.LastErr, errRetry) {
-		return nil, nil, outcome.LastErr
+		return outcome.LastErr
 	}
-	reason := schedule.stopReason
-	if reason == "" && ctx.Err() != nil {
-		return nil, nil, contextError(ctx, lastErr)
+	if ctx := r.request.Context(); ctx.Err() != nil {
+		return contextError(ctx, r.lastErr)
 	}
-	if errors.Is(outcome.Cause, backoff.ErrMaxElapsedTime) {
-		reason = "maximum retry elapsed time exceeded"
-	}
-	return nil, nil, &RetryError{Attempts: attempts, Reason: reason, Err: lastErr}
-}
-
-// prepareReplay resolves the key once on the request cloned for each attempt.
-// Client-wide default headers do not opt a request into replay or stand in for
-// a generated key, since their values are shared across calls.
-func (c *Client) prepareReplay(req *http.Request, callerHeaders http.Header) bool {
-	switch req.Method {
-	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
-		return true
-	}
-	hasKey := false
-	for _, header := range []string{"Idempotency-Key", "X-Idempotency-Key", c.idempotencyHeader} {
-		if header == "" {
-			continue
-		}
-		if strings.TrimSpace(callerHeaders.Get(header)) != "" {
-			hasKey = true
-		}
-		if strings.TrimSpace(req.Header.Get(header)) == "" {
-			// net/http treats even an empty standard key as a replay signal.
-			req.Header.Del(header)
+	// backoff checks the attempt limit before asking the schedule for
+	// a delay, and the elapsed-time budget after receiving one.
+	failure := r.schedule.stop
+	if failure == nil {
+		if errors.Is(outcome.Cause, backoff.ErrMaxElapsedTime) {
+			failure = &RetryError{Reason: RetryReasonMaxElapsedTime, Wait: r.schedule.wait}
+		} else {
+			failure = &RetryError{Reason: RetryReasonMaxAttempts}
 		}
 	}
-	if !hasKey && c.idempotencyHeader != "" {
-		req.Header.Set(c.idempotencyHeader, newIdempotencyKey())
-		hasKey = true
-	}
-	return hasKey || c.retryNonIdempotent
-}
-
-func newIdempotencyKey() string {
-	// Generate a version 4 UUID.
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-func (c *Client) requestWithDefaults(ctx context.Context, req *http.Request) *http.Request {
-	request := req.Clone(ctx)
-	if request.Header == nil {
-		request.Header = make(http.Header)
-	}
-	for key, values := range c.headers {
-		if _, exists := request.Header[key]; !exists {
-			request.Header[key] = values
-		}
-	}
-	return request
-}
-
-func (c *Client) send(req *http.Request) (*http.Response, error) {
-	if c.perAttemptTimeout <= 0 {
-		return c.httpClient.Do(req)
-	}
-	ctx, cancel := context.WithTimeout(req.Context(), c.perAttemptTimeout)
-	resp, err := c.httpClient.Do(req.WithContext(ctx))
-	if err != nil {
-		cancel()
-		return resp, err
-	}
-	body := resp.Body
-	resp.Body = &responseReader{Reader: body, close: func() error {
-		defer cancel()
-		return body.Close()
-	}}
-	return resp, nil
+	failure.Attempts, failure.Err = r.attempts, r.lastErr
+	return failure
 }
 
 func contextError(ctx context.Context, lastErr error) error {

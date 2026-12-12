@@ -27,12 +27,12 @@ func TestCustomBackOffWaitCap(t *testing.T) {
 		opts     []Option
 		attempts int
 		elapsed  time.Duration
-		reason   string
+		reason   RetryReason
 	}{
-		{"uncapped by default", []Option{WithMaxElapsedTime(time.Hour)}, 2, time.Minute, ""},
-		{"capped when set", []Option{WithMaxElapsedTime(time.Hour), WithMaxRetryWait(10 * time.Second)}, 2, 10 * time.Second, ""},
+		{"uncapped by default", []Option{WithMaxElapsedTime(time.Hour)}, 2, time.Minute, RetryReasonMaxAttempts},
+		{"capped when set", []Option{WithMaxElapsedTime(time.Hour), WithMaxRetryWait(10 * time.Second)}, 2, 10 * time.Second, RetryReasonMaxAttempts},
 		// The default 30-second budget still bounds an uncapped wait.
-		{"bounded by elapsed time", nil, 1, 0, "maximum retry elapsed time exceeded"},
+		{"bounded by elapsed time", nil, 1, 0, RetryReasonMaxElapsedTime},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -118,12 +118,26 @@ func TestStatusWaitOptions(t *testing.T) {
 }
 
 func TestConfiguredStatusWaitExceedsCap(t *testing.T) {
-	calls := 0
-	client := New(WithHTTPClient(statusClient(&calls, 503, "")), WithWaitOn503(2*time.Minute))
-	_, err := client.GetBytes(t.Context(), "https://example.test")
-	var exhausted *RetryError
-	if !errors.As(err, &exhausted) || calls != 1 || !strings.Contains(exhausted.Reason, "configured 503 wait") {
-		t.Fatalf("error = %v, calls = %d", err, calls)
+	for _, tt := range []struct {
+		code   int
+		option Option
+		reason RetryReason
+		detail string
+	}{
+		{429, WithLongBackOffOn429(2 * time.Minute), RetryReason429WaitTooLong, "configured 429 minimum"},
+		{503, WithWaitOn503(2 * time.Minute), RetryReason503WaitTooLong, "configured 503 wait"},
+	} {
+		t.Run(tt.detail, func(t *testing.T) {
+			calls := 0
+			client := New(WithHTTPClient(statusClient(&calls, tt.code, "")), tt.option)
+			_, err := client.GetBytes(t.Context(), "https://example.test")
+			var exhausted *RetryError
+			if !errors.As(err, &exhausted) || calls != 1 || exhausted.Reason != tt.reason ||
+				exhausted.Wait != 2*time.Minute || exhausted.MaxWait != 10*time.Second ||
+				!strings.Contains(err.Error(), tt.detail+" exceeds maximum wait of 10s") {
+				t.Fatalf("error = %#v, calls = %d", err, calls)
+			}
+		})
 	}
 }
 
@@ -153,7 +167,7 @@ func TestRetryAfterOnAllStatusesExceedsCap(t *testing.T) {
 			if errors.As(err, &exhausted) != tt.retryable {
 				t.Fatalf("retryable = %t, error = %v", tt.retryable, err)
 			}
-			if tt.retryable && !strings.Contains(exhausted.Reason, "Retry-After exceeds maximum wait") {
+			if tt.retryable && exhausted.Reason != RetryReasonRetryAfterTooLong {
 				t.Fatalf("unexpected stop reason: %s", exhausted.Reason)
 			}
 		})

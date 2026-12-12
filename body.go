@@ -39,8 +39,8 @@ func (c *Client) GetReader(ctx context.Context, url string) (io.ReadCloser, erro
 	return c.openBody(resp)
 }
 
-// PostBytes sends a POST request and reads the response body. The request is
-// sent once unless the client was built with WithRetryNonIdempotent or
+// PostBytes sends a POST request and reads the response body. The request
+// gets one attempt unless the client was built with WithRetryNonIdempotent or
 // WithIdempotencyKeyHeader.
 func (c *Client) PostBytes(ctx context.Context, url, contentType string, body []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -70,6 +70,10 @@ func (c *Client) readBytes(ctx context.Context, req *http.Request) ([]byte, erro
 // here, rather than leaving it to the transport, keeps compression on for
 // injected clients that disable it; openBody decompresses the response.
 func (c *Client) prepareRequest(req *http.Request) {
+	// A range can start in the middle of a gzip stream and be undecodable.
+	if req.Header.Get("Range") != "" || c.headers.Get("Range") != "" {
+		return
+	}
 	if req.Header.Get("Accept-Encoding") == "" && len(c.headers.Values("Accept-Encoding")) == 0 {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}

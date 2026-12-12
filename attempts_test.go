@@ -21,7 +21,7 @@ func TestMaxAttemptsBelowOneMeansOneAttempt(t *testing.T) {
 		_, err := New(WithHTTPClient(failingClient(&calls)), WithMaxAttempts(n), fixedBackOff(0)).
 			GetBytes(t.Context(), "https://example.test")
 		var retryErr *RetryError
-		if !errors.As(err, &retryErr) || retryErr.Attempts != 1 || calls != 1 {
+		if !errors.As(err, &retryErr) || retryErr.Attempts != 1 || retryErr.Reason != RetryReasonMaxAttempts || calls != 1 {
 			t.Fatalf("WithMaxAttempts(%d): error = %v, attempts = %d", n, err, calls)
 		}
 	}
@@ -35,7 +35,7 @@ func TestUnlimitedAttemptsStopAtElapsedTime(t *testing.T) {
 		_, err := New(WithHTTPClient(failingClient(&calls)), WithUnlimitedAttempts(),
 			WithMaxElapsedTime(time.Hour), WithMaxRetryWait(time.Minute), fixedBackOff(time.Minute)).GetBytes(t.Context(), "https://example.test")
 		var retryErr *RetryError
-		if !errors.As(err, &retryErr) || calls < 60 || time.Since(start) > time.Hour {
+		if !errors.As(err, &retryErr) || retryErr.Reason != RetryReasonMaxElapsedTime || calls < 60 || time.Since(start) > time.Hour {
 			t.Fatalf("error = %v, attempts = %d, elapsed = %s", err, calls, time.Since(start))
 		}
 	})

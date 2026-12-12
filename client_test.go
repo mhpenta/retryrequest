@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -135,7 +136,7 @@ func TestRetryAfter(t *testing.T) {
 				var status *StatusError
 				var exhausted *RetryError
 				if !errors.As(err, &status) || status.StatusCode != tt.code || status.RetryAfter <= tt.cap ||
-					!errors.As(err, &exhausted) || !strings.Contains(exhausted.Reason, "Retry-After") || calls.Load() != 1 {
+					!errors.As(err, &exhausted) || exhausted.Reason != RetryReasonRetryAfterTooLong || calls.Load() != 1 {
 					t.Fatalf("error = %v, attempts = %d", err, calls.Load())
 				}
 				return
@@ -155,6 +156,8 @@ func TestParseRetryAfter(t *testing.T) {
 	for value, want := range map[string]time.Duration{
 		"": -1, "later": -1, "-1": -1, "1.5": -1, "99999999999999999999": -1,
 		"0": 0, " 00120 ": 2 * time.Minute,
+		"4294967296":                    4294967296 * time.Second,
+		"9223372037":                    -1, // Overflow when converted to nanoseconds.
 		"Thu, 12 Nov 2026 12:00:30 GMT": 30 * time.Second,
 		"Thu, 12 Nov 2026 11:00:00 GMT": 0,
 	} {
@@ -170,10 +173,10 @@ func TestWaitBudgets(t *testing.T) {
 		options []Option
 		timeout time.Duration
 		want    time.Duration
-		reason  string
+		reason  RetryReason
 	}{
-		{"context deadline", nil, time.Second, 0, "context deadline"},
-		{"elapsed budget", []Option{WithMaxElapsedTime(time.Second)}, 0, 0, "elapsed"},
+		{"context deadline", nil, time.Second, 0, RetryReasonContextDeadline},
+		{"elapsed budget", []Option{WithMaxElapsedTime(time.Second)}, 0, 0, RetryReasonMaxElapsedTime},
 		{"max wait cap", []Option{WithMaxRetryWait(time.Second)}, 0, time.Second, ""},
 		{"retry after below backoff", nil, 0, 2 * time.Second, ""},
 	} {
@@ -207,7 +210,7 @@ func TestWaitBudgets(t *testing.T) {
 				}
 				var exhausted *RetryError
 				var status *StatusError
-				if !errors.As(err, &exhausted) || !strings.Contains(exhausted.Reason, tt.reason) ||
+				if !errors.As(err, &exhausted) || exhausted.Reason != tt.reason || exhausted.Wait != 2*time.Second ||
 					!errors.As(err, &status) || status.StatusCode != 503 || ctx.Err() != nil ||
 					errors.Is(err, context.DeadlineExceeded) || calls != 1 {
 					t.Fatalf("error = %v, attempts = %d, context = %v", err, calls, ctx.Err())
@@ -281,6 +284,74 @@ func TestGetBodyFailurePreservesFirstFailure(t *testing.T) {
 	}
 }
 
+func TestDoRejectsInvalidInputBeforeSending(t *testing.T) {
+	calls := 0
+	client := New(WithHTTPClient(failingClient(&calls)), fixedBackOff(0))
+	if _, err := client.Do(t.Context(), nil); err == nil {
+		t.Fatal("nil request succeeded")
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, ctx := range []context.Context{nil, canceled} {
+		body := &countedBody{Reader: strings.NewReader("payload")}
+		req, err := http.NewRequest(http.MethodPut, "https://example.test", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Do(ctx, req)
+		if err == nil || (ctx != nil && !errors.Is(err, context.Canceled)) || !body.closed || body.read != 0 || calls != 0 {
+			t.Fatalf("error = %v, body = %+v, attempts = %d", err, body, calls)
+		}
+	}
+}
+
+func TestNilReplayBodyStopsBeforeSending(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPut, "https://example.test", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) { return nil, nil }
+	calls := 0
+	_, err = New(WithHTTPClient(failingClient(&calls)), fixedBackOff(0)).Do(t.Context(), req)
+	var status *StatusError
+	if calls != 1 || !errors.As(err, &status) || !strings.Contains(err.Error(), "GetBody") {
+		t.Fatalf("attempts = %d, error = %v", calls, err)
+	}
+}
+
+func TestSwitchingProtocolsClosesWithoutReading(t *testing.T) {
+	// After a 101 the body is a live connection that may wait for the client.
+	body := &countedBody{Reader: strings.NewReader("protocol data")}
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusSwitchingProtocols, Body: body}, nil
+	})
+	_, err := New(WithHTTPClient(&http.Client{Transport: transport})).GetBytes(t.Context(), "https://example.test")
+	var status *StatusError
+	if !errors.As(err, &status) || status.StatusCode != 101 || !body.closed || body.read != 0 {
+		t.Fatalf("error = %v, body = %+v", err, body)
+	}
+}
+
+func TestTerminalErrorDrainingFailure(t *testing.T) {
+	for _, cause := range []error{ErrBodyTooLarge, context.Canceled, backoff.Permanent(io.ErrClosedPipe)} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			body := &countedBody{Reader: io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(cause))}
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 503, Body: body}, nil
+			})
+			client := New(WithHTTPClient(&http.Client{Transport: transport}), WithRetryIf(func(*http.Response, error) bool {
+				t.Fatal("terminal error reached the retry predicate")
+				return true
+			}))
+			_, err := client.GetBytes(t.Context(), "https://example.test")
+			var status *StatusError
+			if !errors.Is(err, cause) || !errors.As(err, &status) || string(status.Body) != "partial" || !body.closed {
+				t.Fatalf("error = %v, body = %+v", err, body)
+			}
+		})
+	}
+}
+
 func TestAttemptsCountedOnce(t *testing.T) {
 	for _, transportFailure := range []bool{false, true} {
 		t.Run(fmt.Sprint(transportFailure), func(t *testing.T) {
@@ -296,7 +367,7 @@ func TestAttemptsCountedOnce(t *testing.T) {
 			_, err := New(WithHTTPClient(client), WithMaxAttempts(3), fixedBackOff(0)).
 				GetBytes(t.Context(), "http://example.test")
 			var exhausted *RetryError
-			if !errors.As(err, &exhausted) || exhausted.Attempts != 3 || calls != 3 {
+			if !errors.As(err, &exhausted) || exhausted.Attempts != 3 || exhausted.Reason != RetryReasonMaxAttempts || calls != 3 {
 				t.Fatalf("error = %v, attempts = %d", err, calls)
 			}
 			var status *StatusError
